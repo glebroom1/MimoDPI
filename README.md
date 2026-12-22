@@ -1,4 +1,23 @@
-﻿# ⚡ zapret-GUI
+# MimoDPI
+
+[Русский](README.md) | [English](README.en.md)
+
+MimoDPI (ранее zapret-GUI) — графический интерфейс для Windows и Android.
+
+## Скачать
+
+- **[Android 0.1.0-test15 (Beta)](https://github.com/glebroom1/MimoDPI/releases/tag/android-v0.1.0-test15)** — APK, соответствующие исходники, лицензии и контрольные суммы. При переходе со старой тестовой сборки с прежним ключом подписи нужно один раз удалить её; локальные настройки сбросятся.
+- **[Windows 0.9.0](https://github.com/glebroom1/MimoDPI/releases/tag/v0.9.0)** — предыдущая версия. Новая Windows 0.10.0 beta ещё проходит проверку и пока не опубликована.
+
+[Отдельные каталоги Android и Windows](https://github.com/glebroom1/MimoDPI-strategies) · [Все релизы](https://github.com/glebroom1/MimoDPI/releases)
+
+## Авторы и лицензии
+
+Собственный код MimoDPI — [MIT](LICENSE). Android APK распространяется под GPLv3 с сохранением оригинальных лицензий; авторство и соответствующие исходники указаны в CREDITS.md и LICENSING.md в архиве релиза. Благодарим bol-van (zapret), Flowseal (сборка и TGProxy), Basil (WinDivert), Qt/PySide, hufrea (ByeDPI), romanvht (ByeByeDPI), heiher (HEV SOCKS5 Tunnel) и авторов остальных зависимостей. [Сторонние компоненты Windows](THIRD_PARTY.md); точные лицензии и исходники соответствующих версий приводятся в релизных материалах.
+
+> Проект разработан с помощью ИИ; бета-версии могут содержать ошибки. Объём испытаний и ограничения указаны в описаниях релизов.
+
+## Предыдущие версии и документация
 
 **Графический интерфейс для zapret под Windows.** Подключение, подбор стратегий и основные настройки — в одном окне. Текущая версия приложения: **zapret GUI 0.9.0**.
 
