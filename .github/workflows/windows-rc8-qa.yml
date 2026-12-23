@@ -1,0 +1,153 @@
+name: Private Windows Setup RC8 lifecycle
+on:
+  push:
+    branches: ['qa/windows-rc8-20261223']
+permissions:
+  contents: read
+jobs:
+  setup:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Fetch exact draft installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'MimoDPI-RC8-Setup.exe'
+          $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/927190823"
+          Invoke-WebRequest -Uri $uri -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream'; 'X-GitHub-Api-Version' = '2022-11-28' } -MaximumRedirection 5 -OutFile $out
+          if ((Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash -ne 'd0a146db747e76ddf1ecf5d42b1b8b836de4bf1d89f66434ec9b5e02b8fb0311') { throw 'Asset digest mismatch' }
+          Write-Host 'Verified exact draft RC8 Setup digest'
+      - name: Verify isolated Windows installer lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Require([bool]$ok, [string]$message) { if (!$ok) { throw $message }; Write-Host "PASS: $message" }
+          $setup = Join-Path $env:RUNNER_TEMP 'MimoDPI-RC8-Setup.exe'
+          $expected = 'd0a146db747e76ddf1ecf5d42b1b8b836de4bf1d89f66434ec9b5e02b8fb0311'
+          Require ((Get-FileHash -LiteralPath $setup).Hash -eq $expected) 'Installer SHA256 exact'
+          Require ($env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and [Environment]::Is64BitOperatingSystem -and [Environment]::Is64BitProcess) 'Disposable hosted x64 runner only'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          Require ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Administrative runner token'
+          Write-Host ('Windows build {0}; current session {1}' -f [Environment]::OSVersion.Version, (Get-Process -Id $PID).SessionId)
+          $base = Join-Path $env:ProgramFiles 'MimoDPI'
+          $app = Join-Path $base 'MimoDPI.exe'
+          $data = Join-Path $env:LOCALAPPDATA 'MimoDPI'
+          $reg = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{05F2176E-9E22-4301-8C3A-5BCE40485D79}_is1'
+          $commonPrograms = [Environment]::GetFolderPath('CommonPrograms')
+          $commonDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+          $userPrograms = [Environment]::GetFolderPath('Programs')
+          $userDesktop = [Environment]::GetFolderPath('DesktopDirectory')
+          $start = Join-Path $commonPrograms 'MimoDPI\MimoDPI.lnk'
+          $ruRead = Join-Path $commonPrograms 'MimoDPI\Инструкция.lnk'
+          $enRead = Join-Path $commonPrograms 'MimoDPI\Read me.lnk'
+          $desk = Join-Path $commonDesktop 'MimoDPI.lnk'
+          $links = @($start,$ruRead,$enRead,$desk,(Join-Path $userPrograms 'MimoDPI\MimoDPI.lnk'),(Join-Path $userPrograms 'MimoDPI\Инструкция.lnk'),(Join-Path $userPrograms 'MimoDPI\Read me.lnk'),(Join-Path $userDesktop 'MimoDPI.lnk'))
+          function Check-NoAutostart {
+            foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')) {
+              if (Test-Path -LiteralPath $key) { Require ((Get-Item -LiteralPath $key).GetValueNames() -notcontains 'MimoDPI') "No MimoDPI Run value: $key" }
+            }
+            $tasks = @(Get-ScheduledTask | Where-Object TaskName -eq 'MimoDPI')
+            Require ($tasks.Count -eq 0) 'No MimoDPI scheduled task'
+            Require (@(Get-Process -Name MimoDPI,winws,winws2 -ErrorAction SilentlyContinue).Count -eq 0) 'No application/engine process launched'
+          }
+          function Check-NoLinks { foreach ($l in $links) { Require (!(Test-Path -LiteralPath $l)) 'No MimoDPI shortcut' } }
+          function Run-Setup([string]$label,[string[]]$options) {
+            $log = Join-Path $env:RUNNER_TEMP "$label.log"
+            $arguments = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/LOG="' + $log + '"')) + $options
+            $process = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru -Wait
+            Write-Host "$label exit code: $($process.ExitCode)"
+            if ($process.ExitCode -ne 0 -and (Test-Path -LiteralPath $log)) {
+              Get-Content -LiteralPath $log | Select-String 'Visual C\+\+|Maintenance is paused|Cannot verify maintenance|previous registration|An older or unverifiable|folder is not managed' | Select-Object -Last 4 | ForEach-Object { Write-Host $_.Line }
+            }
+            return $process.ExitCode
+          }
+          Require (!(Test-Path -LiteralPath $base)) 'No preexisting application directory'
+          Require (!(Test-Path -LiteralPath $reg)) 'No preexisting uninstall registration'
+          Require (!(Test-Path -LiteralPath $data)) 'No preexisting MimoDPI data'
+          Check-NoAutostart
+          Check-NoLinks
+          $min = [version]'14.51.36247.0'
+          $regOK = $false
+          foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32,[Microsoft.Win32.RegistryView]::Registry64)) {
+            $h = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,$view)
+            try {
+              $k = $h.OpenSubKey('SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64')
+              if ($k) { try { $v = [version]::new([int]$k.GetValue('Major'),[int]$k.GetValue('Minor'),[int]$k.GetValue('Bld'),[int]$k.GetValue('Rbld')); if ($k.GetValue('Installed') -eq 1 -and $v -ge $min) { $regOK = $true } } finally { $k.Dispose() } }
+            } finally { $h.Dispose() }
+          }
+          $filesOK = $true
+          foreach ($dll in @('msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+            $p = Join-Path "$env:WINDIR\System32" $dll
+            if (!(Test-Path -LiteralPath $p)) { $filesOK = $false; continue }
+            $f = (Get-Item -LiteralPath $p).VersionInfo
+            $v = [version]::new($f.FileMajorPart,$f.FileMinorPart,$f.FileBuildPart,$f.FilePrivatePart)
+            Write-Host "$dll $v"
+            if ($v -lt $min) { $filesOK = $false }
+          }
+          $rc = Run-Setup 'fresh-en-none' @('/LANG=english','/MERGETASKS="!shortcutstartmenu,!shortcutdesktop"')
+          if (!$regOK -or !$filesOK) {
+            Require ($rc -ne 0 -and !(Test-Path -LiteralPath $base) -and !(Test-Path -LiteralPath $reg)) 'Missing VC prerequisite rejected before application files/registration written'
+            Check-NoLinks
+            Check-NoAutostart
+            throw 'BLOCKED: native runtime absent/too old; no redistributable installed by this job.'
+          }
+          Require ($rc -eq 0) 'Fresh install succeeds with compatible runtime'
+          Require ((Test-Path -LiteralPath $app) -and (Get-Item -LiteralPath $app).Length -gt 1000000) 'Installed GUI EXE present'
+          $version = (Get-Item -LiteralPath $app).VersionInfo.ProductVersion
+          Require ($version -eq '0.10.0') 'GUI product version 0.10.0'
+          Require ((Get-ItemProperty -LiteralPath $reg).DisplayVersion -eq '0.10.0') 'Uninstall registration version 0.10.0'
+          foreach ($f in @('Welcome.txt','LICENSE','THIRD_PARTY.md','SOURCES.md','PACKAGING.md','install-build.txt')) { Require (Test-Path -LiteralPath (Join-Path $base "Documents\$f")) "Installed docs: $f" }
+          Require ((Get-Content -LiteralPath (Join-Path $base 'Documents\install-build.txt') -Raw).Trim() -eq '8') 'Installed build ordinal 8'
+          Require (@(Get-ChildItem -LiteralPath (Join-Path $base 'Documents\licenses') -Recurse -File).Count -gt 100) 'License inventory present'
+          Check-NoLinks
+          Check-NoAutostart
+          $appHash = (Get-FileHash -LiteralPath $app).Hash
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $settings = Join-Path $data 'settings.json'
+          $marker = Join-Path $data 'qa-preserve.txt'
+          [IO.File]::WriteAllText($settings,'{"theme":"dark","interval":45}')
+          [IO.File]::WriteAllText($marker,'isolated verifier sentinel')
+          $hashes = @((Get-FileHash -LiteralPath $settings).Hash,(Get-FileHash -LiteralPath $marker).Hash)
+          function Check-Data {
+            Require ((Get-FileHash -LiteralPath $settings).Hash -eq $hashes[0]) 'Dummy settings preserved byte-for-byte'
+            Require ((Get-FileHash -LiteralPath $marker).Hash -eq $hashes[1]) 'Dummy marker preserved byte-for-byte'
+          }
+          $rc = Run-Setup 'reinstall-ru-both' @('/LANG=russian','/TASKS="shortcutstartmenu,shortcutdesktop"')
+          Require ($rc -eq 0) 'Same-ordinal reinstall succeeds'
+          Require ((Get-FileHash -LiteralPath $app).Hash -eq $appHash) 'Reinstalled GUI hash unchanged'
+          Check-Data
+          Check-NoAutostart
+          $wsh = New-Object -ComObject WScript.Shell
+          foreach ($pair in @(@{Link=$start;Target=$app},@{Link=$desk;Target=$app},@{Link=$ruRead;Target=(Join-Path $base 'Documents\Welcome.txt')})) {
+            Require (Test-Path -LiteralPath $pair.Link) 'Selected shortcut exists'
+            Require ($wsh.CreateShortcut($pair.Link).TargetPath -eq $pair.Target) 'Shortcut points to installed target'
+          }
+          Require (!(Test-Path -LiteralPath $enRead)) 'Russian Read me shortcut localized'
+          $unins = @(Get-ChildItem -LiteralPath $base -File -Filter 'unins*.exe')
+          Require ($unins.Count -eq 1) 'Exactly one uninstaller'
+          $unlog = Join-Path $env:RUNNER_TEMP 'uninstall.log'
+          $session = (Get-Process -Id $PID).SessionId
+          $explorers = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
+          Write-Host "Current session: $session; same-session Explorer processes: $($explorers.Count)"
+          $un = Start-Process -FilePath $unins[0].FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="' + $unlog + '"')) -PassThru -Wait
+          Write-Host "uninstall exit code: $($un.ExitCode)"
+          if ($un.ExitCode -ne 0) {
+            $guard = @()
+            if (Test-Path -LiteralPath $unlog) {
+              $guard = @(Get-Content -LiteralPath $unlog | Select-String 'interactive Windows account|Cannot verify maintenance safety|startup entry|Maintenance is paused|той же учётной записи Windows|безопасно проверить состояние программы|автозапуска|сетевой движок')
+              $guard | Select-Object -Last 4 | ForEach-Object { Write-Host $_.Line }
+            }
+            Check-Data
+            if ($session -le 0 -or $explorers.Count -eq 0) { throw 'BLOCKED: uninstall failed; headless runner lacks the interactive Explorer session required by the safety guard. No bypass attempted.' }
+            throw 'FAIL: uninstall blocked or failed despite interactive runner session. No guard bypass attempted.'
+          }
+          Require (!(Test-Path -LiteralPath $app)) 'GUI removed'
+          Require (!(Test-Path -LiteralPath $reg)) 'Uninstall registration removed'
+          Check-NoLinks
+          Check-Data
+          Check-NoAutostart
+          Write-Host 'PASS: fresh install, opt-in shortcuts, same-ordinal reinstall, uninstall, data retention; no app/network/engine execution.'
