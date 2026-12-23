@@ -2,10 +2,11 @@ name: Private Windows Setup RC8 lifecycle
 on:
   push:
     branches: ['qa/windows-rc8-20261223']
-permissions:
-  contents: read
+permissions: {}
 jobs:
   setup:
+    permissions:
+      contents: write
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
