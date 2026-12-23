@@ -1,0 +1,201 @@
+name: Android 0.10.0 public APK • offline UI
+on:
+  push:
+    branches: ['qa/android-public-offline-ui-20261223']
+    paths: ['.github/workflows/android-public-offline-ui.yml']
+permissions:
+  contents: read
+jobs:
+  emulator:
+    if: github.repository == 'glebroom1/MimoDPI' && github.event.repository.private == false && github.run_attempt == 1 && github.event.head_commit.message == 'QA public Android 0.10.0 offline UI once'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+      - name: Verify KVM, install the official API 30 image and verify the public release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(uname -m)" = x86_64
+          test -c /dev/kvm || { echo "::error::BLOCKED: /dev/kvm missing"; exit 1; }
+          if ! [[ -w /dev/kvm && -r /dev/kvm ]]; then
+            sudo chown "$(id -u)" /dev/kvm
+            test -r /dev/kvm && test -w /dev/kvm
+          fi
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin"
+          IMAGE='system-images;android-30;google_apis;x86_64'
+          # Use the standard runner's existing Android SDK licenses; never accept new ones here.
+          "$SDK/sdkmanager" --install "$IMAGE" "emulator" "platform-tools" </dev/null
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/public-ui-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          test -f "$ANDROID_HOME/system-images/android-30/google_apis/x86_64/system.img"
+          printf 'no\n' | "$SDK/avdmanager" create avd --name public_ui --package "$IMAGE" --device pixel
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+            --max-time 120 --output public.apk \
+            https://github.com/glebroom1/MimoDPI/releases/download/android-v0.10.0/MimoDPI-Android-0.10.0.apk
+          printf '%s  public.apk\n' '468b90c50ffaba9d755fba7d47727279cb7afb648b1463efa4674b66b0c31602' | sha256sum --check
+          echo 'APK digest matched the public 0.10.0 release.' > evidence/result.txt
+      - name: Test release on a network-isolated Android emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > qa-ui.py <<'PY_UI'
+          import re, subprocess as sp, time
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          P = "io.github.glebroom1.mimodpi.youtube"
+          OUT = Path("evidence")
+          def note(s):
+              print(s, flush=True)
+              with (OUT/"result.txt").open("a") as out: print(s, file=out)
+          def adb(*args):
+              return sp.check_output(["adb",*args], timeout=25)
+          def sh(*args): return adb("shell",*args).decode().strip()
+          def tree():
+              for _ in range(4):
+                  try:
+                      sh("uiautomator","dump","/data/local/tmp/public-ui.xml")
+                      root = ET.fromstring(sh("cat","/data/local/tmp/public-ui.xml"))
+                      if any(n.get("package")==P for n in root.iter("node")):
+                          return root
+                  except (ValueError, ET.ParseError, sp.SubprocessError): pass
+                  time.sleep(1)
+              raise RuntimeError("No accessible foreground view owned by app")
+          def nodes(root):
+              return [n for n in root.iter("node") if n.get("package")==P]
+          def sig(root):
+              return [(n.get("text"), n.get("content-desc"), n.get("resource-id")) for n in nodes(root)]
+          def safe():
+              focus=sh("dumpsys","window")
+              if not any("mCurrentFocus" in l and (P+"/") in l for l in focus.splitlines()):
+                  raise RuntimeError("Not taking a screenshot outside the target app")
+              services=sh("dumpsys","activity","services",P)
+              if "ServiceRecord{" in services: raise RuntimeError("Unexpected running app service; stopping")
+              if sh("settings","get","global","airplane_mode_on")!="1":
+                  raise RuntimeError("Airplane mode lost")
+          def record(name,root):
+              safe()
+              # Do not publish a view showing credentials, a proxy URL, or long key data.
+              labels=" ".join(v or "" for n in root.iter("node") for v in (n.get("text"),n.get("content-desc")))
+              if re.search(r"tg://|https?://t\.me/proxy|\b[0-9a-f]{32,}\b|(?:secret|password|секрет|пароль)\s*[:=]\s*\S+",labels,re.I):
+                  note("Withheld screenshot on privacy guard: "+name)
+                  return
+              img=adb("exec-out","screencap","-p")
+              if not img.startswith(b"\x89PNG\r\n\x1a\n"): raise RuntimeError("Invalid screenshot")
+              (OUT/(name+".png")).write_bytes(img)
+              note("Screenshot: "+name+".png")
+          def navigate(root, labels):
+              safe()
+              matches=[]
+              parents={c:p for p in root.iter() for c in p}
+              for node in nodes(root):
+                  if not any((node.get(key) or "").strip().casefold() in labels for key in ("text","content-desc")): continue
+                  if node.get("enabled")!="true" or node.get("checkable")=="true": continue
+                  a=node
+                  while a is not None and a.get("clickable")!="true": a=parents.get(a)
+                  if a is None or a.get("package")!=P or a.get("checkable")=="true": continue
+                  if any(c is not node and (c.get("text") or c.get("content-desc") or "").strip().casefold() not in labels
+                         and (c.get("text") or c.get("content-desc")) for c in a.iter("node")): continue
+                  xy=list(map(int,re.findall(r"\d+",node.get("bounds",""))))
+                  if len(xy)==4 and xy[2]>xy[0] and xy[3]>xy[1]: matches.append(tuple(xy))
+              if len(set(matches))!=1: return None
+              x,y,r,b=matches[0]
+              sh("input","tap",str((x+r)//2),str((y+b)//2))
+              time.sleep(.8)
+              dest=tree()
+              safe()
+              if sig(dest)==sig(root):
+                  note("Navigation did not change app view.")
+                  return None
+              return dest
+          home=tree()
+          record("01-home",home)
+          note("Foreground inspection found the installed app; no app service was running.")
+          menu=navigate(home,{"меню","открыть меню","ещё","еще","другие параметры","меню приложения","☰","⋮","more options","menu","open menu","more"})
+          if menu is not None: record("02-menu",menu)
+          baseline=menu if menu is not None else home
+          page=navigate(baseline,{"настройки","настройки приложения","settings","app settings"})
+          if page is not None: record("03-settings",page)
+          else: note("Settings not verified: no unique safe visible navigation target/transition.")
+          if page is None:
+              page=navigate(baseline,{"о приложении","о программе","about","about app"})
+              if page is not None: record("03-about",page)
+          if menu is None: note("Menu not verified: no unique safe visible navigation target/transition.")
+          if page is not None or menu is not None:
+              safe()
+              sh("input","keyevent","KEYCODE_BACK")
+              back=tree()
+              target=baseline if page is not None else home
+              note("Back returned to prior view." if sig(back)==sig(target) else "Back sent; prior view not confirmed.")
+          PY_UI
+          cat > qa-device.sh <<'DEVICE_SH'
+          set -Eeuo pipefail
+          # All Android processes run as the ordinary runner user, in a network namespace
+          # with only loopback for local ADB. No virtual Ethernet pair or default route.
+          [[ "$(ip -o link show | wc -l)" -eq 1 ]] && ip link show lo >/dev/null || exit 1
+          [[ -z "$(ip route show default)" && -z "$(ip -6 route show default)" ]] || exit 1
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_SERIAL=emulator-5554
+          note() { printf '%s\n' "$*" | tee -a evidence/result.txt; }
+          trap 'note "BLOCKED: device check failed at shell line $LINENO (see step log)."' ERR
+          adb start-server
+          emulator @public_ui -port 5554 -accel on -gpu software -no-window -no-audio \
+            -no-boot-anim -no-snapshot -camera-back none -camera-front none -memory 2048 > "$RUNNER_TEMP/qa-emulator.txt" 2>&1 &
+          emu=$!
+          trap 'kill "$emu" 2>/dev/null || :; adb kill-server >/dev/null 2>&1 || :' EXIT
+          ready=false
+          for i in $(seq 1 150); do
+            if ! kill -0 "$emu" 2>/dev/null; then note 'BLOCKED: emulator exited before boot.'; exit 1; fi
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then ready=true; break; fi
+            sleep 2
+          done
+          [[ "$ready" == true ]] || { note 'BLOCKED: emulator boot timeout.'; exit 1; }
+          abi="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          bridge="$(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+          note "Android API $(adb shell getprop ro.build.version.sdk | tr -d '\r'); guest ABIs: $abi; native bridge: $bridge."
+          case ",$abi," in *,arm64-v8a,*) ;; *) note 'BLOCKED: system image does not advertise arm64-v8a.'; exit 1;; esac
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc wifi disable
+          adb shell svc data disable
+          for i in $(seq 1 15); do
+            [[ "$(adb shell settings get global airplane_mode_on | tr -d '\r')" == 1 && "$(adb shell cmd wifi status | tr -d '\r')" == *"Wifi is disabled"* ]] && break
+            sleep 1
+          done
+          [[ "$(adb shell settings get global airplane_mode_on | tr -d '\r')" == 1 && "$(adb shell cmd wifi status | tr -d '\r')" == *"Wifi is disabled"* ]]
+          note 'Airplane mode on; Wi-Fi off; mobile data disabled; host network namespace has loopback only.'
+          adb shell wm dismiss-keyguard
+          if ! result="$(adb install public.apk 2>&1)"; then note "BLOCKED: adb install: $result"; exit 1; fi
+          note "adb install: $result"
+          pkg=io.github.glebroom1.mimodpi.youtube
+          native="$(adb shell dumpsys package "$pkg" | sed -n 's/^ *primaryCpuAbi=//p' | head -n1 | tr -d '\r')"
+          note "Installed primary ABI: $native"
+          [[ "$native" == arm64-v8a ]]
+          component="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$pkg" | tr -d '\r' | tail -n1)"
+          [[ "$component" == "$pkg/"* ]] || { note 'BLOCKED: release launcher unresolved'; exit 1; }
+          start="$(adb shell am start -W -n "$component")"
+          printf '%s\n' "$start"
+          grep -Eq '^Status: ok' <<<"$start"
+          python3 qa-ui.py
+          adb shell am force-stop "$pkg"
+          note 'App stopped. No VPN/proxy, strategy, traffic, updater or Telegram tests requested or performed.'
+          DEVICE_SH
+          # A separate namespace encloses BOTH adb and emulator. Only loopback is configured.
+          ns=public-android-ui
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns delete "$ns" || :' EXIT
+          sudo ip -n "$ns" link set lo up
+          sudo ip netns exec "$ns" sudo -u "$(id -un)" env -i HOME="$HOME" USER="$(id -un)" \
+            PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 ANDROID_HOME="$ANDROID_HOME" \
+            ANDROID_SDK_ROOT="$ANDROID_HOME" ANDROID_AVD_HOME="$RUNNER_TEMP/public-ui-avd" RUNNER_TEMP="$RUNNER_TEMP" \
+            timeout --signal=TERM --kill-after=10s 11m bash qa-device.sh
+      - name: Publish limited test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-0.10.0-offline-ui
+          retention-days: 1
+          if-no-files-found: warn
+          path: |
+            evidence/result.txt
+            evidence/*.png
